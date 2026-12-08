@@ -15,6 +15,36 @@ require_relative "pure_adapter"
 
 DIR = __dir__
 FIXTURES = File.join(DIR, "fixtures")
+# wall-clock cap on one oracle run; ORACLE_TIMEOUT (per case, inside oracle_native.rb) does not
+# cover a hang outside a case, which once left an orphaned oracle spinning for a week
+ORACLE_SUITE_TIMEOUT = (ENV["ORACLE_SUITE_TIMEOUT"] || "1800").to_f
+
+# Runs the oracle in its own process group so that a timeout (or an interrupted run_diff) also
+# kills its forked per-case children; returns true on success.
+def run_oracle(suite, cases_path, res_path)
+  pid = Process.spawn({ "RUBYLIB" => nil, "RUBYOPT" => nil }, RbConfig.ruby, File.join(DIR, "oracle_native.rb"),
+                      cases_path, res_path, pgroup: true)
+  deadline = Time.now + ORACLE_SUITE_TIMEOUT
+  loop do
+    _, status = Process.wait2(pid, Process::WNOHANG)
+    if status
+      pid = nil
+      return status.success?
+    end
+    raise "oracle for #{suite} exceeded #{ORACLE_SUITE_TIMEOUT.to_i}s (ORACLE_SUITE_TIMEOUT)" if Time.now >= deadline
+
+    sleep 0.2
+  end
+ensure
+  if pid
+    begin
+      Process.kill(:KILL, -pid)
+      Process.wait(pid)
+    rescue Errno::ESRCH, Errno::ECHILD
+      nil
+    end
+  end
+end
 
 def fixture_for(suite, refresh: false)
   cases = RegexpCorpus.suite(suite)
@@ -28,8 +58,7 @@ def fixture_for(suite, refresh: false)
   res_path = File.join(FIXTURES, ".#{suite}.results.json")
   File.write(cases_path, JSON.generate(cases))
   # run the oracle in a clean process (no -I of nokogiri-pure)
-  ok = system({ "RUBYLIB" => nil, "RUBYOPT" => nil }, RbConfig.ruby, File.join(DIR, "oracle_native.rb"), cases_path, res_path)
-  raise "oracle failed for #{suite}" unless ok
+  raise "oracle failed for #{suite}" unless run_oracle(suite, cases_path, res_path)
 
   results = JSON.parse(File.read(res_path))
   File.delete(cases_path, res_path)
